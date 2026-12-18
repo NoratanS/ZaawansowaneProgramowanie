@@ -7,7 +7,9 @@ authors = [
     { name = "Krzysztof Bielski", email = "kbielski23@gmail.com" }
 ]
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "pika>=1.5.2",
+]
 
 [dependency-groups]
 dev = [
@@ -22,4 +24,4 @@ line-length = 88
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "src/queues_on_files"]
+pythonpath = ["src", "src/queues_on_rabbit"]

@@ -1,69 +1,76 @@
-import csv
-from multiprocessing import Pool
+"""Needs RabbitMQ on localhost:5672 (``docker compose up -d`` in
+``src/queues_on_rabbit``); skipped otherwise."""
 
-from job_queue import add_job, claim_next_job, finish_job
+import uuid
 
+import pika
+import pytest
 
-def read_rows(path):
-    with open(path, newline="") as f:
-        return list(csv.DictReader(f))
-
-
-def test_add_job_writes_pending_record(tmp_path):
-    queue = tmp_path / "queue.csv"
-
-    first = add_job(queue)
-    second = add_job(queue)
-
-    rows = read_rows(queue)
-    assert [r["id"] for r in rows] == [str(first), str(second)]
-    assert all(r["status"] == "pending" for r in rows)
+from job_queue import add_job, connect, consume
 
 
-def test_claim_takes_oldest_pending_and_marks_in_progress(tmp_path):
-    queue = tmp_path / "queue.csv"
-    add_job(queue)
-    add_job(queue)
-
-    job_id = claim_next_job(queue, consumer="c1")
-
-    rows = read_rows(queue)
-    assert job_id == 1
-    assert rows[0]["status"] == "in_progress"
-    assert rows[0]["consumer"] == "c1"
-    assert rows[1]["status"] == "pending"
+def _rabbit_running():
+    try:
+        pika.BlockingConnection(pika.ConnectionParameters("localhost")).close()
+    except pika.exceptions.AMQPConnectionError:
+        return False
+    return True
 
 
-def test_claim_returns_none_when_nothing_pending(tmp_path):
-    queue = tmp_path / "queue.csv"
-    assert claim_next_job(queue, consumer="c1") is None
-
-    add_job(queue)
-    claim_next_job(queue, consumer="c1")
-    assert claim_next_job(queue, consumer="c1") is None
+pytestmark = pytest.mark.skipif(not _rabbit_running(), reason="RabbitMQ is not running")
 
 
-def test_finish_job_marks_done(tmp_path):
-    queue = tmp_path / "queue.csv"
-    add_job(queue)
-    job_id = claim_next_job(queue, consumer="c1")
-
-    finish_job(queue, job_id)
-
-    assert read_rows(queue)[0]["status"] == "done"
-
-
-def _claim(path):
-    return claim_next_job(path, consumer="worker")
+@pytest.fixture
+def queue():
+    name = f"test-{uuid.uuid4().hex}"
+    connection, channel = connect(name)
+    yield name, channel
+    channel.queue_delete(name)
+    connection.close()
 
 
-def test_parallel_consumers_never_claim_the_same_job(tmp_path):
-    queue = tmp_path / "queue.csv"
-    for _ in range(50):
-        add_job(queue)
+def pending_count(channel, queue):
+    return channel.queue_declare(queue, passive=True).method.message_count
 
-    with Pool(8) as pool:
-        claimed = pool.map(_claim, [queue] * 60)
 
-    job_ids = [j for j in claimed if j is not None]
-    assert sorted(job_ids) == list(range(1, 51))
+def test_add_job_queues_pending_jobs(queue):
+    name, channel = queue
+
+    first = add_job(channel, name)
+    second = add_job(channel, name)
+
+    assert first != second
+    assert pending_count(channel, name) == 2
+
+
+def test_consume_works_jobs_in_order_and_marks_them_done(queue):
+    name, channel = queue
+    added = [add_job(channel, name) for _ in range(3)]
+    worked = []
+
+    def work(job):
+        worked.append(job["id"])
+        if len(worked) == len(added):
+            channel.connection.add_callback_threadsafe(channel.stop_consuming)
+
+    consume(channel, work, name)
+
+    assert worked == added
+    assert pending_count(channel, name) == 0
+
+
+def test_job_goes_back_to_pending_when_consumer_dies_mid_job(queue):
+    name, _ = queue
+    connection, channel = connect(name)
+    job_id = add_job(channel, name)
+
+    def crash(job):
+        raise RuntimeError("consumer died")
+
+    with pytest.raises(RuntimeError):
+        consume(channel, crash, name)
+    connection.close()
+
+    _, checker = connect(name)
+    method, _, body = checker.basic_get(name, auto_ack=True)
+    assert method is not None and job_id.encode() in body

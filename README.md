@@ -22,16 +22,27 @@ uv run pycodestyle .         # check style
 uv run pre-commit run --all-files   # run all hooks on e
 ```
 
-## Queues on files
+## Queues on RabbitMQ
 
-A job queue stored in `src/queues_on_files/queue.csv`. Each job has a status:
-`pending` → `in_progress` → `done`. A file lock stops two consumers from
-taking the same job.
+The queues_on_files job queue, moved to the RabbitMQ queue `phone_calls`.
+A job's status is where its message is:
+
+| Status | In RabbitMQ | Management UI column |
+| --- | --- | --- |
+| `pending` | queued, waiting for a consumer | Ready |
+| `in_progress` | delivered to a consumer, not acknowledged yet | Unacked |
+| `done` | acknowledged, so RabbitMQ deletes it | Ack rate |
+
+RabbitMQ hands each job to one consumer only, and each consumer takes one job
+at a time (`prefetch_count=1`). A job is acknowledged only after its work
+finishes, so if a consumer dies mid-job the job goes back to `pending`.
 
 ```bash
-cd src/queues_on_files
+cd src/queues_on_rabbit
+docker compose up -d                                     # start RabbitMQ
 for i in $(seq 100); do uv run python producer.py; done   # queue 100 jobs
 uv run python consumer.py    # run this in several terminals
 ```
 
-Each job takes 30s; an idle consumer checks the file every 5s.
+Each job takes 30s. Watch the queue at <http://localhost:15672> (guest / guest).
+Consumers don't poll: RabbitMQ pushes the next job as soon as one is free.
